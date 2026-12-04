@@ -1148,6 +1148,7 @@
         </div>
         <div style="display:flex;gap:8px;">
             <button class="btn btn-ghost btn-sm" id="btn-acc-enrich" onclick="enrichAccMissing()" title="Web-search product photos and product-page links for entries missing them">🖼 Find Photos &amp; Links</button>
+            <button class="btn btn-ghost btn-sm" onclick="openDedup('acc')" title="Find and remove duplicate entries">🧹 De-dupe</button>
             <button class="btn btn-primary btn-sm" onclick="openAccModal()">+ Log Purchase</button>
         </div>
     </div>
@@ -1400,6 +1401,7 @@
             <span id="mat-scan-status" style="font-size:0.8rem;color:var(--text-secondary);"></span>
             <button class="btn btn-primary btn-sm" onclick="document.getElementById('mat-receipt-input').click()">📎 Upload Receipts</button>
             <button class="btn btn-ghost btn-sm" onclick="openMatModal()">+ Add Material</button>
+            <button class="btn btn-ghost btn-sm" onclick="openDedup('mat')" title="Find and remove duplicate entries">🧹 De-dupe</button>
             <input type="file" id="mat-receipt-input" accept="image/*,application/pdf,.eml,.txt,message/rfc822,text/plain" multiple style="display:none;" onchange="onMatReceiptsSelected(this);this.value='';">
         </div>
     </div>
@@ -1483,6 +1485,20 @@
         <div class="modal-actions" style="display:flex;gap:10px;margin-top:18px;flex-wrap:wrap;">
             <button type="button" class="btn btn-primary" onclick="saveMaterial()">💾 Save</button>
             <button type="button" class="btn btn-ghost" onclick="closeMatModal()">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<!-- ══ DEDUPLICATION MODAL ══ -->
+<div class="modal-overlay" id="dedup-modal">
+    <div class="modal" style="max-width:720px;">
+        <div class="modal-title" id="dedup-title">Duplicates</div>
+        <div class="modal-sub">Each group keeps the entry marked <strong>KEEP</strong> — pick a different keeper with the radio, or check "leave this group alone" to skip it. Nothing is deleted until you confirm below.</div>
+        <div id="dedup-groups" style="max-height:55vh;overflow-y:auto;display:flex;flex-direction:column;gap:14px;margin-top:10px;"></div>
+        <div class="modal-actions" style="display:flex;gap:10px;margin-top:18px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn btn-danger" id="dedup-run" onclick="runDedup()">🗑 Delete duplicates</button>
+            <button type="button" class="btn btn-ghost" onclick="closeDedup()">Cancel</button>
+            <span id="dedup-status" style="font-size:0.8rem;color:var(--text-secondary);"></span>
         </div>
     </div>
 </div>
@@ -7901,6 +7917,168 @@ Rules: quantity and lineTotal must be plain JSON numbers. If nothing on the rece
 
         document.getElementById('mat-modal').addEventListener('click', e => {
             if (e.target === document.getElementById('mat-modal')) closeMatModal();
+        });
+
+        
+        // ══════════ DEDUPLICATION (accessories + reloading materials) ══════════
+        const dedupNorm = s => String(s === null || s === undefined ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim();
+        const dedupNumKey = v => { const n = parseFloat(v); return isNaN(n) ? '' : String(n); };
+
+        const DEDUP_CFG = {
+            acc: {
+                label: 'Accessories', coll: 'armory_accessories',
+                list: () => accessories,
+                exact: ['purchaseDate', 'vendor', 'brand', 'description', 'quantity', 'price', 'sku', 'mpn'],
+                loose: ['purchaseDate', 'vendor', 'quantity', 'price'],
+                nums: ['quantity', 'price'],
+                hasIdentity: p => dedupNorm(p.brand) + dedupNorm(p.description) !== '',
+                looseEligible: p => dedupNorm(p.purchaseDate) !== '' && dedupNumKey(p.price) !== '',
+                line1: p => [p.brand, p.description].filter(Boolean).join(' ') || '(no description)',
+                line2: p => [p.purchaseDate, p.vendor, p.category,
+                    (p.quantity !== '' && p.quantity !== undefined && p.quantity !== null) ? 'qty ' + p.quantity : '',
+                    dedupNumKey(p.price) !== '' ? '$' + (+p.price).toFixed(2) : '',
+                    p.sku ? 'SKU ' + p.sku : ''].filter(Boolean).join(' · '),
+                keeperScore: p => (p.receiptUrl ? 4 : 0) + (p.imageUrl ? 2 : 0) + (p.productUrl ? 1 : 0),
+                after: () => { if (typeof renderAccessories === 'function') renderAccessories(); }
+            },
+            mat: {
+                label: 'Reloading Materials', coll: 'armory_reloading',
+                list: () => materials,
+                exact: ['date', 'vendor', 'materialType', 'brand', 'description', 'quantity', 'unit', 'cost', 'lot'],
+                loose: ['date', 'vendor', 'quantity', 'cost'],
+                nums: ['quantity', 'cost'],
+                hasIdentity: m => dedupNorm(m.brand) + dedupNorm(m.description) !== '',
+                looseEligible: m => dedupNorm(m.date) !== '' && dedupNumKey(m.cost) !== '',
+                line1: m => [m.brand, m.description].filter(Boolean).join(' ') || '(no description)',
+                line2: m => [m.date, m.materialType, m.vendor,
+                    (m.quantity !== '' && m.quantity !== undefined && m.quantity !== null) ? 'qty ' + m.quantity + (m.unit ? ' ' + m.unit : '') : '',
+                    dedupNumKey(m.cost) !== '' ? '$' + (+m.cost).toFixed(2) : '',
+                    m.lot ? 'Lot ' + m.lot : ''].filter(Boolean).join(' · '),
+                keeperScore: m => (m.receiptUrl ? 1 : 0),
+                after: () => { if (typeof renderMaterials === 'function') renderMaterials(); }
+            }
+        };
+
+        let dedupMode = null, dedupGroups = [];
+
+        function dedupKeyOf(entry, fields, cfg) {
+            return fields.map(f => cfg.nums.includes(f) ? dedupNumKey(entry[f]) : dedupNorm(entry[f])).join('¦');
+        }
+
+        function findDuplicateGroups(cfg) {
+            const list = cfg.list() || [];
+            const groups = [];
+            const grouped = new Set();
+
+            // tier 1: every relevant field identical (normalized)
+            const exactMap = {};
+            list.forEach(e => {
+                if (!cfg.hasIdentity(e)) return;
+                const k = dedupKeyOf(e, cfg.exact, cfg);
+                (exactMap[k] = exactMap[k] || []).push(e);
+            });
+            Object.values(exactMap).forEach(g => {
+                if (g.length > 1) { groups.push({ tier: 'exact', entries: g }); g.forEach(e => grouped.add(e._docId)); }
+            });
+
+            // tier 2: same date, vendor, quantity and price — description differs
+            const looseMap = {};
+            list.forEach(e => {
+                if (grouped.has(e._docId) || !cfg.looseEligible(e)) return;
+                const k = dedupKeyOf(e, cfg.loose, cfg);
+                (looseMap[k] = looseMap[k] || []).push(e);
+            });
+            Object.values(looseMap).forEach(g => {
+                if (g.length > 1) groups.push({ tier: 'likely', entries: g });
+            });
+
+            // default keeper: best evidence attached, then oldest record
+            const created = e => { const t = new Date(e.createdAt || 0).getTime(); return isNaN(t) ? 0 : t; };
+            groups.forEach(g => {
+                g.entries.sort((a, b) => (cfg.keeperScore(b) - cfg.keeperScore(a)) || (created(a) - created(b)));
+                g.keep = g.entries[0]._docId;
+                g.skip = false;
+            });
+            return groups;
+        }
+
+        function openDedup(mode) {
+            const cfg = DEDUP_CFG[mode];
+            dedupMode = mode;
+            dedupGroups = findDuplicateGroups(cfg);
+            if (!dedupGroups.length) { toast(`No duplicate ${cfg.label.toLowerCase()} found 🎉`, 'success'); return; }
+            document.getElementById('dedup-title').textContent = `Duplicate ${cfg.label} — ${dedupGroups.length} group${dedupGroups.length === 1 ? '' : 's'}`;
+            renderDedupGroups();
+            const m = document.getElementById('dedup-modal');
+            m.style.display = 'flex';
+            void m.offsetWidth;
+            m.classList.add('show');
+        }
+
+        function renderDedupGroups() {
+            const cfg = DEDUP_CFG[dedupMode];
+            const wrap = document.getElementById('dedup-groups');
+            wrap.innerHTML = dedupGroups.map((g, gi) => `
+                <div style="border:1px solid var(--border);border-radius:6px;padding:12px;${g.skip ? 'opacity:0.45;' : ''}">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap;">
+                        <span style="font-size:0.68rem;font-weight:700;letter-spacing:0.1em;color:${g.tier === 'exact' ? 'var(--danger)' : 'var(--warn)'};">
+                            ${g.tier === 'exact' ? 'EXACT MATCH' : 'POSSIBLE MATCH — same date, vendor, qty & price'} · ${g.entries.length} ENTRIES</span>
+                        <label style="font-size:0.76rem;color:var(--text-secondary);display:flex;align-items:center;gap:6px;cursor:pointer;">
+                            <input type="checkbox" ${g.skip ? 'checked' : ''} onchange="dedupGroups[${gi}].skip=this.checked;renderDedupGroups();dedupCount();"> leave this group alone</label>
+                    </div>
+                    ${g.entries.map(e => `
+                        <label style="display:flex;gap:10px;align-items:flex-start;padding:7px 8px;border-radius:4px;cursor:pointer;${g.keep === e._docId ? 'background:var(--accent-dim);' : ''}">
+                            <input type="radio" name="dedup-g${gi}" ${g.keep === e._docId ? 'checked' : ''} ${g.skip ? 'disabled' : ''}
+                                   onchange="dedupGroups[${gi}].keep='${e._docId}';renderDedupGroups();" style="margin-top:3px;">
+                            <span style="flex:1;min-width:0;">
+                                <strong style="font-size:0.86rem;">${escHtml(cfg.line1(e))}</strong>
+                                ${g.keep === e._docId ? '<span style="font-size:0.62rem;font-weight:800;letter-spacing:0.08em;color:var(--accent);margin-left:6px;">KEEP</span>' : '<span style="font-size:0.62rem;font-weight:700;letter-spacing:0.08em;color:var(--danger);margin-left:6px;">DELETE</span>'}
+                                <br><span style="font-size:0.76rem;color:var(--text-secondary);">${escHtml(cfg.line2(e))}${e.receiptUrl ? ' · 📎 receipt' : ''}</span>
+                            </span>
+                        </label>`).join('')}
+                </div>`).join('');
+            dedupCount();
+        }
+
+        function dedupCount() {
+            const n = dedupGroups.reduce((s, g) => s + (g.skip ? 0 : g.entries.length - 1), 0);
+            const btn = document.getElementById('dedup-run');
+            btn.textContent = `🗑 Delete ${n} duplicate${n === 1 ? '' : 's'}`;
+            btn.disabled = n === 0;
+            return n;
+        }
+
+        function closeDedup() {
+            const m = document.getElementById('dedup-modal');
+            m.classList.remove('show');
+            m.style.display = 'none';
+        }
+
+        async function runDedup() {
+            const cfg = DEDUP_CFG[dedupMode];
+            const doomed = [];
+            dedupGroups.forEach(g => { if (!g.skip) g.entries.forEach(e => { if (e._docId !== g.keep) doomed.push(e._docId); }); });
+            if (!doomed.length) return;
+            if (!confirm(`Delete ${doomed.length} duplicate ${cfg.label.toLowerCase()} entr${doomed.length === 1 ? 'y' : 'ies'}? The kept entries and receipt files stay.`)) return;
+            const status = document.getElementById('dedup-status');
+            const btn = document.getElementById('dedup-run');
+            btn.disabled = true;
+            let done = 0, failed = 0;
+            for (const id of doomed) {
+                try { await db.collection(cfg.coll).doc(id).delete(); done++; }
+                catch (e) { console.error('dedup delete', id, e); failed++; }
+                status.textContent = `deleting… ${done + failed}/${doomed.length}`;
+            }
+            status.textContent = '';
+            btn.disabled = false;
+            closeDedup();
+            cfg.after();
+            if (failed) toast(`Removed ${done}, but ${failed} failed — try again`, 'error');
+            else toast(`Removed ${done} duplicate${done === 1 ? '' : 's'} ✓`, 'success');
+        }
+
+        document.getElementById('dedup-modal').addEventListener('click', e => {
+            if (e.target === document.getElementById('dedup-modal')) closeDedup();
         });
 
         function toast(msg, type='', undoFn=null) {
